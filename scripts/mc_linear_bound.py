@@ -15,6 +15,8 @@ fault on SAT-2, at the same prior and horizons.
 Usage (conda activate orca; batches under $ORCA_BATCHES, default ~/orca-batches):
   python scripts/mc_linear_bound.py bound OUT.json      linear bound (gyro/none, m9_forced F1/F7)
   python scripts/mc_linear_bound.py achieved OUT.json   MC posteriors (m8_m10_combined)
+  python scripts/mc_linear_bound.py nn OUT.json FAULT,...           MLP detectors (NN table)
+  python scripts/mc_linear_bound.py nn_achieved OUT.json FAULT,...  their saved posteriors
 """
 
 from __future__ import annotations
@@ -230,7 +232,7 @@ def cross_corr(zs, lmax):
     return r / np.outer(d0, d0)[None]
 
 
-def noise_model(series, regs):
+def noise_model(series, regs, lmax=None):
     """Regime spreads (within-seed), cross-correlation and the per-seed offset covariance of a
     vector residual. `series` is a list of (n, K) arrays over seeds."""
     k = series[0].shape[1]
@@ -243,7 +245,7 @@ def noise_model(series, regs):
             sd[g] = np.nanstd(cat[sel], axis=0)
     sd = np.where(np.isfinite(sd), sd, np.nanmax(sd, axis=0))
     zs = [x / sd[g] for x, g in zip(dm, regs, strict=True)]
-    r = cross_corr(zs, LMAX)
+    r = cross_corr(zs, LMAX if lmax is None else lmax)
     means = np.array([np.nanmean(x, axis=0) for x in series])
     sbar = np.sqrt(np.nanmean(cat ** 2, axis=0))
     lr = np.outer(sbar, sbar) * r.sum(axis=0)          # long-run covariance of one sample
@@ -258,7 +260,8 @@ def noise_model(series, regs):
 def cov_window(nm, reg, idx):
     """Time-major covariance of the K-vector at sample indices idx: (len(idx) K) square."""
     n, k = len(idx), nm["r"].shape[1]
-    lag = np.clip(idx[None, :] - idx[:, None], -LMAX, LMAX) + LMAX
+    lm = (nm["r"].shape[0] - 1) // 2
+    lag = np.clip(idx[None, :] - idx[:, None], -lm, lm) + lm
     blk = nm["r"][lag]                                  # (n, n, k, k): corr(i, a; j, b)
     s = nm["sd"][reg[idx]]                              # (n, k)
     c = blk * s[:, None, :, None] * s[None, :, None, :]
@@ -286,7 +289,8 @@ CASES = {  # name: (fault, model, target columns or None for every node)
 }
 
 
-def stage_bound(out: Path):
+def prepare_bound():
+    """Ridge fits on FIT/VAL and the residual noise models on EVAL, per case and kind."""
     bus = sm.BUS[VEH]
     probe = views(NONE, 0, [VEH])[1][VEH]
     cols = {"eps": {bus: [V_COL]},
@@ -316,6 +320,17 @@ def stage_bound(out: Path):
         own, sw = (np.mean([np.nanvar(x[:, sel], axis=0) for x in res[m][k]])
                    for k in ("own", "sw"))
         result.setdefault(name, {})["resid_var_own_sw"] = [float(own), float(sw)]
+    return cols, fits, nmods, result
+
+
+def case_columns(cols, name):
+    _, m, tcols = CASES[name]
+    allc = cols[m][sm.BUS[VEH]]
+    return m, [allc.index(c) for c in (tcols or allc)]
+
+
+def stage_bound(out: Path):
+    cols, fits, nmods, result = prepare_bound()
     jobs = [(f, int(p.name.split("_")[1])) for f in FORCED for p in sorted(FORCED[f].glob("seed_*"))
             if (NONE / p.name).is_dir()]
     per = {name: [] for name in CASES}
@@ -366,12 +381,13 @@ def stage_bound(out: Path):
 
 
 # ---------------------------------------------------------------- achieved
-POSTERIORS = {"single": "posterior_mcd_fresh", "multi, instantaneous": "posterior_mcdm_sig_fresh",
+POSTERIORS = {"single": "posterior_mcd_fresh", "single, matched filter": "posterior_mcd_mf_fresh",
+              "multi, instantaneous": "posterior_mcdm_sig_fresh",
               "multi, store-and-forward": "posterior_mcdm_sig_comms_fresh"}
 
 
-def labels(seed):
-    return json.loads((COMBINED / f"seed_{seed:05d}" / "labels.json").read_text())
+def labels(seed, batch=COMBINED):
+    return json.loads((batch / f"seed_{seed:05d}" / "labels.json").read_text())
 
 
 def _logit(p):
@@ -407,6 +423,70 @@ def cv_ce(p1, s1, p0, s0, k=5):
     return float(PI * np.mean(c1) + (1 - PI) * np.mean(c0)) / np.log(2)
 
 
+def take_end(batch: Path, seed: int, sat: str):
+    d = SeedData(batch / f"seed_{seed:05d}")
+    return d.t_take_s(sat), d.t_end_s
+
+
+def at(g, t, t_end):
+    """The latest posterior at or before t (causal), the prior PI before the first one (a
+    sparse detector, such as the wheels' at slews, has seen nothing yet), None past the run."""
+    if t > t_end:
+        return None
+    ts = g.t_s.to_numpy()
+    k = int(np.searchsorted(ts, t, side="right")) - 1
+    return PI if k < 0 else float(g.p.iloc[k])
+
+
+def achieved_rows(series, lab, pos, neg, batch: Path, veh: str, full=False):
+    """Information per horizon, from the causal posterior (`at`). Positives are read at
+    arm + h. Negatives are read at the same time relative to their own take (`I_recal_cv`):
+    the posterior carries the spec's onset prior, which rises toward each seed's take, so
+    reading negatives at the same clock time (`I_recal_cv_clock`) lets the prior's timing
+    alone tell the classes apart."""
+    hy = float(sm.h2(PI))
+    te = {s: take_end(batch, s, veh) for s in [*pos, *neg]}
+    takes = {s: te[s][0] for s in te}
+    ends = {s: te[s][1] for s in te}
+    rows = {}
+    for hh in sm.HORIZONS_H:
+        p1, s1, times, rel = [], [], [], []
+        for s in pos:
+            g = series.get(s)
+            t = lab[s]["t_arm_s"] + hh * 3600
+            v = None if g is None else at(g, t, ends[s])
+            if v is None or takes[s] is None:
+                continue
+            p1.append(v)
+            s1.append(s)
+            times.append(t)
+            rel.append(t - takes[s])
+        if len(p1) < 2:
+            continue
+        p0, s0, q0, r0 = [], [], [], []
+        for s in neg:
+            g = series.get(s)
+            if g is None:
+                continue
+            for t, dr in zip(times, rel, strict=True):
+                v = at(g, t, ends[s])
+                if v is not None:
+                    q0.append(v)
+                    r0.append(s)
+                if takes[s] is not None and (v := at(g, takes[s] + dr, ends[s])) is not None:
+                    p0.append(v)
+                    s0.append(s)
+        row = dict(n_pos=len(p1), n_neg=len(p0), I_recal_cv=hy - cv_ce(p1, s1, p0, s0),
+                   I_recal_cv_clock=hy - cv_ce(p1, s1, q0, r0),
+                   median_p1=float(np.median(p1)))
+        if full:
+            row.update(I_raw=hy - ce_bits(p1, p0),
+                       I_recal_insample=hy - ce_bits(p1, p0, *recal(p1, p0)),
+                       frac_p0_gt_0p5=float(np.mean(np.array(p0) > 0.5)))
+        rows[hh] = row
+    return rows
+
+
 def stage_achieved(out: Path):
     result = {"_H_y_bits": float(sm.h2(PI))}
     for form, sub in POSTERIORS.items():
@@ -425,40 +505,215 @@ def stage_achieved(out: Path):
             neg = [s for s in seeds if lab[s].get("fault_id") in (None, "none")
                    or lab[s].get("vehicle") != VEH]
             series = {s: g.sort_values("t_s") for s, g in pf.groupby("seed")}
-            rows = {}
-            for hh in sm.HORIZONS_H:
-                p1, s1, times = [], [], []
-                for s in pos:
-                    g = series.get(s)
-                    t = lab[s]["t_arm_s"] + hh * 3600
-                    if g is None or t > g.t_s.iloc[-1]:
-                        continue
-                    k = int(np.searchsorted(g.t_s.to_numpy(), t))
-                    p1.append(float(g.p.iloc[k]))
-                    s1.append(s)
-                    times.append(t)
-                if len(p1) < 2:
-                    continue
-                p0, s0 = [], []
-                for s in neg:
-                    g = series.get(s)
-                    if g is None:
-                        continue
-                    ts, ps = g.t_s.to_numpy(), g.p.to_numpy()
-                    for t in times:
-                        if t <= ts[-1]:
-                            p0.append(float(ps[int(np.searchsorted(ts, t))]))
-                            s0.append(s)
-                hy = float(sm.h2(PI))
-                raw = hy - ce_bits(p1, p0)
-                rows[hh] = dict(n_pos=len(p1), n_neg=len(p0), I_raw=raw,
-                                I_recal_insample=hy - ce_bits(p1, p0, *recal(p1, p0)),
-                                I_recal_cv=hy - cv_ce(p1, s1, p0, s0),
-                                median_p1=float(np.median(p1)),
-                                frac_p0_gt_0p5=float(np.mean(np.array(p0) > 0.5)))
+            rows = achieved_rows(series, lab, pos, neg, COMBINED, VEH, full=True)
             result.setdefault(fault, {})[form] = rows
             print(fault, form, json.dumps(rows), flush=True)
     out.write_text(json.dumps(result, indent=1, default=float))
+
+
+# ---------------------------------------------------------------- MLP detectors (mcdnn)
+NN = {  # fault: (detector, target columns used, forced batches by profile, posteriors, mix batch)
+    "mag_bias": ("mcdn_mag", None,
+                 {"step": "multisat/mag_bias_step", "ramp": "multisat/mag_bias_ramp"},
+                 {"single": "posterior_single", "multi, instantaneous": "posterior_sig",
+                  "multi, store-and-forward": "posterior_sig_comms"}, "multisat/mix"),
+    "gnss_jump": ("mcdn_gnss", [0, 1, 2],
+                  {"step": "multisat/gnss_jump_step", "ramp": "multisat/gnss_jump_ramp"},
+                  {"single": "posterior_single", "multi, instantaneous": "posterior_sig",
+                   "multi, store-and-forward": "posterior_sig_comms"}, "multisat/mix"),
+    "gyro_bias": ("mcdn_gyro", None,
+                  {"step": "gyro/gyro_bias_step", "ramp": "gyro/gyro_bias_ramp"},
+                  {"single": "posterior_gyro_single", "multi, instantaneous": "posterior_gyro_sig",
+                   "multi, store-and-forward": "posterior_gyro_sig_comms"}, "gyro/mix"),
+    "F4": ("mcdn_wheels", None, {"step": "m9_forced/F4"},
+           {"single": "posterior_mcdn_single_fresh",
+            "multi, instantaneous": "posterior_mcdn_sig_fresh",
+            "multi, store-and-forward": "posterior_mcdn_sig_comms_fresh"}, "m8_m10_combined"),
+}
+NN_SEEDS = 15                      # paired seeds per profile
+NN_HP = [int(h * 3600 / sm.DT) for h in sm.HORIZONS_H]
+NN_PRE = int(sm.PRE_S / sm.DT)
+NN_LMAX = int(30 * 3600 / sm.DT)   # 30 h of lags on the 30 s tick grid
+
+
+def nn_views(batch: Path, seed: int, base: str, sats=None):
+    """Per vehicle: the detector's own and multi-satellite inputs at its samples, the targets,
+    the sample ticks, the tick grid and the regimes."""
+    from expand3.detect.mcdnn import MCDN
+    d = SeedData(batch / f"seed_{seed:05d}")
+    own, sw = MCDN[base](CFG, PARAMS_DIR), MCDN[f"{base}_sig"](CFG, PARAMS_DIR)
+    out = {}
+    for sat in sats or d.sat_ids:
+        s = own.samples(d, sat)
+        m = d.measurements(sat)
+        reg = sm.regimes(m, sunlit(m, CFG))
+        out[sat] = dict(t=s.t, tick=s.tick, own=own.x(d, sat, s), sw=sw.x(d, sat, s),
+                        y=s.y, n_ticks=len(m["t_s"]), reg=reg)
+    return seed, out
+
+
+def nn_fit(base: str, ncols: int, cols):
+    """One ridge per (kind, target column), pooled over all vehicles as the shared MLP is, the
+    penalty chosen on VAL."""
+    accs, val = {}, {}
+    with ProcessPoolExecutor(6) as ex:
+        for f in as_completed([ex.submit(nn_views, NONE, s, base) for s in [*FIT, *VAL]]):
+            seed, vs = f.result()
+            for v in vs.values():
+                for kind in ("own", "sw"):
+                    x = np.nan_to_num(v[kind]).astype(np.float64)
+                    for j in cols:
+                        y = v["y"][:, [j]]
+                        if seed in VAL:
+                            val.setdefault((kind, j), []).append((x, y))
+                        else:
+                            accs.setdefault((kind, j), Acc()).add(x, y)
+    fits = {}
+    for key, acc in accs.items():
+        rf = RidgeFit(acc)
+        errs = [sum(np.nansum((y - rf.predict(x, rf.coef(a))) ** 2) for x, y in val[key])
+                for a in ALPHAS]
+        best = ALPHAS[int(np.argmin(errs))]
+        full = Acc()
+        full += acc
+        for x, y in val[key]:
+            full.add(x, y)
+        rf = RidgeFit(full)
+        fits[key] = (rf, rf.coef(best))
+        print("ridge", base, key, "alpha", best, flush=True)
+    return fits
+
+
+def nn_resid(v, fits, cols):
+    """{kind: (n_ticks, K)} residuals on the tick grid, NaN where there is no sample."""
+    out = {}
+    for kind in ("own", "sw"):
+        x = np.nan_to_num(v[kind]).astype(np.float64)
+        grid = np.full((v["n_ticks"], len(cols)), np.nan)
+        for k, j in enumerate(cols):
+            rf, beta = fits[(kind, j)]
+            grid[v["tick"], k] = v["y"][:, j] - rf.predict(x, beta)[:, 0]
+        out[kind] = grid
+    return out
+
+
+def nn_pair(args):
+    base, batch, seed = args
+    fd = SeedData(BATCHES / batch / f"seed_{seed:05d}")
+    if fd.vehicle is None or fd.t_arm_s is None:
+        return seed, None
+    _, vf = nn_views(BATCHES / batch, seed, base, [fd.vehicle])
+    _, vn = nn_views(NONE, seed, base, [fd.vehicle])
+    return seed, dict(vehicle=fd.vehicle, t_arm=fd.t_arm_s, f=vf[fd.vehicle], n=vn[fd.vehicle],
+                      t_grid=SeedData(NONE / f"seed_{seed:05d}").measurements(fd.vehicle)["t_s"])
+
+
+def stage_nn(out: Path, faults: list[str]):
+    result = json.loads(out.read_text()) if out.is_file() else {}
+    result["_H_y_bits"] = float(sm.h2(PI))
+    hy = float(sm.h2(PI))
+    for fault in faults:
+        base, cols, fits, nmods, veh, forced = prepare_nn(fault)
+        result[fault] = {"vehicle": veh, "detector": base, "cols": cols}
+        _stage_nn_fault(result, fault, base, cols, fits, nmods, forced, hy, out)
+
+
+def prepare_nn(fault: str):
+    """Ridge fits for the detector's inputs and the noise models on EVAL, faulted vehicle."""
+    base, sel_cols, forced, _, _ = NN[fault]
+    _, probe = nn_views(NONE, 0, base, ["SAT-1"])
+    ncols = probe["SAT-1"]["y"].shape[1]
+    cols = sel_cols or list(range(ncols))
+    fits = nn_fit(base, ncols, cols)
+    first = next(iter(forced.values()))
+    veh = SeedData(next((BATCHES / first).glob("seed_*"))).vehicle
+    res = {"own": [], "sw": []}
+    regs = []
+    with ProcessPoolExecutor(6) as ex:
+        for f in as_completed([ex.submit(nn_views, NONE, s, base, [veh]) for s in EVAL]):
+            _, vs = f.result()
+            r = nn_resid(vs[veh], fits, cols)
+            for kind in r:
+                res[kind].append(r[kind])
+            regs.append(vs[veh]["reg"])
+    nmods = {kind: noise_model(res[kind], regs, NN_LMAX) for kind in res}
+    return base, cols, fits, nmods, veh, forced
+
+
+def _stage_nn_fault(result, fault, base, cols, fits, nmods, forced, hy, out):
+    for prof, batch in forced.items():
+        seeds = sorted(int(p.name.split("_")[1]) for p in (BATCHES / batch).glob("seed_*")
+                       if (p / "manifest.json").is_file() and (NONE / p.name).is_dir())
+        rows = []
+        with ProcessPoolExecutor(4) as ex:
+            for fu in as_completed([ex.submit(nn_pair, (base, batch, s))
+                                    for s in seeds[:NN_SEEDS]]):
+                seed, pr = fu.result()
+                if pr is None:
+                    continue
+                rf, rn = nn_resid(pr["f"], fits, cols), nn_resid(pr["n"], fits, cols)
+                n = pr["n"]["n_ticks"]
+                i_arm = int(np.searchsorted(pr["t_grid"], pr["t_arm"]))
+                hab = [min(i_arm + h, n) for h in NN_HP]
+                valid = [i_arm + h <= n for h in NN_HP]
+                idx = np.arange(max(0, i_arm - NN_PRE), hab[-1])
+                row = {"seed": seed}
+                for kind in ("own", "sw"):
+                    mu = (rf[kind] - rn[kind])
+                    ii = idx[np.any(np.isfinite(mu[idx]), axis=1)]
+                    if len(ii) < 2:
+                        row[kind] = [0.0 if v else None for v in valid]
+                        continue
+                    # keep every finite (tick, column) entry, time-major
+                    keep = np.isfinite(mu[ii]).reshape(-1)
+                    cum = np.concatenate([[0], np.cumsum(np.isfinite(mu[ii]).sum(axis=1))])
+                    hp = [int(cum[np.searchsorted(ii, p)]) for p in hab]
+                    cov = cov_window(nmods[kind], pr["n"]["reg"], ii)[np.ix_(keep, keep)]
+                    d2 = sm.d2_curve(mu[ii].reshape(-1)[keep], cov, hp)
+                    row[kind] = [float(x) if v else None
+                                 for x, v in zip(d2, valid, strict=True)]
+                rows.append(row)
+                print("pair", fault, prof, seed, flush=True)
+        summ = {}
+        for j, hh in enumerate(sm.HORIZONS_H):
+            ok = [r for r in rows if r["own"][j] is not None]
+            if not ok:
+                continue
+            io = [hy - sm.h_gauss(PI, r["own"][j]) for r in ok]
+            isw = [hy - sm.h_gauss(PI, r["sw"][j]) for r in ok]
+            summ[hh] = dict(n_seeds=len(ok), Ix=float(np.mean(io)), Ixs=float(np.mean(isw)),
+                            d2x=float(np.median([r["own"][j] for r in ok])),
+                            d2e=float(np.median([r["sw"][j] for r in ok])))
+        result[fault][prof] = summ
+        print(fault, prof, json.dumps(summ), flush=True)
+        out.write_text(json.dumps(result, indent=1, default=float))
+
+
+def stage_nn_achieved(out: Path, faults: list[str]):
+    """The MC detectors' information from their saved posteriors, per profile."""
+    result = json.loads(out.read_text()) if out.is_file() else {}
+    for fault in faults:
+        _, _, forced, posts, mix = NN[fault]
+        batch = BATCHES / mix
+        for form, sub in posts.items():
+            path = batch / "detect" / sub / "posterior.csv"
+            if not path.is_file():
+                continue
+            post = pd.read_csv(path, usecols=["seed", "sat_id", "t_s", "fault_id", "p"])
+            post = post[post.fault_id == fault]
+            seeds = sorted(post.seed.unique())
+            lab = {s: labels(s, batch) for s in seeds}
+            veh = next(lab[s]["vehicle"] for s in seeds if lab[s].get("fault") == fault)
+            post = post[post.sat_id == veh]
+            series = {s: g.sort_values("t_s") for s, g in post.groupby("seed")}
+            neg = [s for s in seeds if lab[s].get("vehicle") != veh]
+            for prof in forced:
+                pos = [s for s in seeds if lab[s].get("fault") == fault
+                       and lab[s].get("profile") == prof and lab[s].get("t_arm_s") is not None]
+                rows = achieved_rows(series, lab, pos, neg, batch, veh)
+                result.setdefault(fault, {}).setdefault(form, {})[prof] = rows
+                print(fault, form, prof, json.dumps(rows), flush=True)
+                out.write_text(json.dumps(result, indent=1, default=float))
 
 
 if __name__ == "__main__":
@@ -467,5 +722,9 @@ if __name__ == "__main__":
         stage_bound(Path(sys.argv[2]))
     elif stage == "achieved":
         stage_achieved(Path(sys.argv[2]))
+    elif stage == "nn":
+        stage_nn(Path(sys.argv[2]), sys.argv[3].split(","))
+    elif stage == "nn_achieved":
+        stage_nn_achieved(Path(sys.argv[2]), sys.argv[3].split(","))
     else:
         raise SystemExit(__doc__)
