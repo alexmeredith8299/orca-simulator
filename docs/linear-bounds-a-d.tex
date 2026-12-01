@@ -1,0 +1,371 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm,bm}
+\usepackage{booktabs,array}
+\usepackage[hidelinks]{hyperref}
+
+\newtheorem{proposition}{Proposition}
+\newtheorem{lemma}{Lemma}
+\theoremstyle{remark}
+\newtheorem{remark}{Remark}
+
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\N}{\mathcal{N}}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\T}{^{\top}}
+\newcommand{\splus}{\operatorname{softplus}}
+\newcommand{\logit}{\operatorname{logit}}
+\newcommand{\code}[1]{\texttt{#1}}
+
+\title{Linear information bounds A and D for fault detection:\\ a derivation}
+\author{EXPAND.3 Phase I fault detection}
+\date{1 December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We derive two bounds on how much a detector can learn about the presence of a fault from the
+residual of a linear model of the nominal telemetry. Bound A gives the detector an oracle: the
+exact signature of the fault on this seed and its onset. The information then has a closed form
+in the Mahalanobis norm of the signature. Bound D removes the oracle: the signature is a mixture,
+over the unknown onset and profile, of a basis built from the fault catalog's physics with a
+Gaussian prior on its magnitude. Its log-likelihood ratio has a closed form for each component, by
+the Woodbury identity and the matrix determinant lemma, and its information is estimated by Monte
+Carlo with paired draws. We show why D must be scored on a time axis on which the onset follows
+the detector's prior, give the standard errors of the estimates, and list the assumptions. The
+implementation is \code{scripts/mc\_linear\_bound.py} (A) and \code{scripts/onset\_bound.py} (A and D).
+\end{abstract}
+
+\section{The detection problem}
+
+Let $y\in\{0,1\}$ indicate whether this seed carries the fault ($y=1$) on the vehicle under test,
+with prior $P(y=1)=\pi$. The spec injects one fault per seed, uniformly over ten, so
+$\pi=0.1$. At an evaluation time $t$, the detector has seen the residual series
+$x\in\R^{N(t)}$: every residual channel at every sample up to $t$, stacked as described in
+Section~\ref{sec:noise}. A bound is the mutual information
+\begin{equation}
+  I(y;x) = H(y) - H(y\mid x), \qquad H(y) = h_2(\pi) = -\pi\log_2\pi-(1-\pi)\log_2(1-\pi)=0.469~\text{bits}.
+\end{equation}
+
+\subsection{Information from a posterior}
+
+Write the log-likelihood ratio and the log posterior odds as
+\begin{equation}
+  \Lambda(x) = \log\frac{p(x\mid y=1)}{p(x\mid y=0)}, \qquad a(x) = \Lambda(x) + \logit\pi,
+\end{equation}
+so that $P(y=1\mid x)=\sigma(a)$ with $\sigma$ the logistic function. Since
+$-\log\sigma(a)=\splus(-a)$ and $-\log(1-\sigma(a))=\splus(a)$, with $\splus(u)=\log(1+e^u)$,
+\begin{equation}\label{eq:hcond}
+  H(y\mid x) = \frac{1}{\ln 2}\Big(\pi\,\E\big[\splus(-a)\mid y=1\big] + (1-\pi)\,\E\big[\splus(a)\mid y=0\big]\Big).
+\end{equation}
+
+\begin{lemma}[Information of a model posterior]\label{lem:ce}
+Let $q(y\mid x)$ be any posterior, for example the exact posterior of a model that differs from
+the true data distribution $p$. Define $\hat I = H(y) - \E_p[-\log_2 q(y\mid x)]$. Then
+\begin{equation}
+  \hat I = I(y;x) - \E_{p(x)}\Big[\mathrm{KL}\big(p(y\mid x)\,\|\,q(y\mid x)\big)\Big] \le I(y;x),
+\end{equation}
+with equality if and only if $q=p$ almost everywhere. In particular $\hat I\ge 0$ is guaranteed
+only when $q$ is the posterior of the true data distribution; a misspecified $q$ can give
+$\hat I<0$.
+\end{lemma}
+\begin{proof}
+$\E_p[-\log q(y\mid x)] = \E_p[-\log p(y\mid x)] + \E_p[\log(p/q)] = H(y\mid x) + \E_{p(x)}\mathrm{KL}(p\|q)$.
+\end{proof}
+
+Bound A uses the exact posterior of its (oracle) model, and its data are drawn from that model, so it is
+an exact mutual information. Bound D uses the exact posterior of the catalog model, but its data are
+drawn from the real faulted runs, so it is $\hat I$ of Lemma~\ref{lem:ce}: a lower bound on what the
+data hold, and an exact measure of what a detector built on the catalog model extracts.
+
+\section{Residuals and the noise model}\label{sec:noise}
+
+\subsection{Linear residuals on the detector's inputs}
+
+For each target channel $k$ (a temperature, the pack voltage, a gyro axis, \dots), a ridge regression
+predicts the nominal signal from exactly the inputs the corresponding MC dropout detector receives:
+$\hat s_k = \bm\phi\T\bm\beta_k$, fitted on fault-free seeds 0--29 with the penalty chosen on seeds
+30--34. Two input sets give two forms: \emph{own} (the vehicle's own inputs) and \emph{multi} (the
+\code{\_sig} inputs, which add the other vehicles' measured signals at the same tick). The residual is
+$r_k = s_k - \hat s_k$. A detector restricted to these residuals, or to any function of them, cannot
+exceed the information they carry, so the bounds apply to a detector that models the nominal signal
+linearly from these inputs.
+
+\subsection{The signature}
+
+For each faulted seed there is a fault-free run of the same seed, bit-identical up to the arm tick.
+Passing both through the same ridge models gives residuals $r^{f}$ and $r^{n}$, and the
+\emph{signature} is
+\begin{equation}
+  \mu = r^{f} - r^{n}.
+\end{equation}
+It is exactly zero before arm, and afterwards it is the fault's whole effect on the residual,
+including any change in the inputs (for example a changed command or current). The model is
+additive: $x = \mu\,\mathbb{1}[y=1] + n$, with the noise $n$ the same under both hypotheses.
+
+\subsection{Gaussian noise with regime spreads, correlation and a seed offset}
+
+Stack the residual time-major: $x = (r_{1,1},\dots,r_{1,K},r_{2,1},\dots)$, sample $i$ and channel
+$a$ at index $(i,a)$. The noise covariance, fitted on fault-free seeds 35--69 of the faulted
+vehicle, is
+\begin{equation}\label{eq:sigma}
+  \Sigma_{(i,a),(j,b)} = s_a(g_i)\,s_b(g_j)\,\rho_{ab}\big(\mathrm{clip}(j-i,\pm L)\big) + O_{ab},
+\end{equation}
+where $g_i$ is the operating regime at sample $i$ (eclipse, sunlit charge or rest, eclipse edge,
+SoC re-reference, busy, \dots), $s_a(g)$ the within-seed spread of channel $a$ in regime $g$,
+$\rho_{ab}(\ell)$ the cross-correlation of the standardized residuals at lag $\ell$ (up to $L=30$~h),
+and $O$ the covariance of a per-seed offset shared by every sample of the run. The offset is the
+covariance of the per-seed means $\bar r$, minus the part the within-seed correlation already
+explains:
+\begin{equation}
+  O = \mathrm{Cov}_{\text{seeds}}(\bar r) - \overline{\left(1/n\right)}\;\bar s\bar s\T\!\circ\!\sum_{\ell}\rho(\ell),
+\end{equation}
+projected onto the positive semidefinite cone, with $n$ the samples per seed and
+$\bar s$ the overall spread. Missing samples are dropped from $x$ and from $\Sigma$.
+
+\subsection{Whitening and the prefix property}\label{sec:prefix}
+
+Let $\Sigma=LL\T$ be the Cholesky factor over the longest window used, and $w=L^{-1}x$, $v=L^{-1}\mu$.
+Since $L$ is lower triangular, its leading $p\times p$ block $L_{pp}$ is the Cholesky factor of the
+leading block $\Sigma_{pp}$, and
+\begin{equation}
+  (L^{-1}x)_{1:p} = L_{pp}^{-1}x_{1:p}.
+\end{equation}
+Because $x$ is time-major, the window ending at time $t$ is a prefix $1{:}p(t)$. One factorization
+therefore serves every evaluation time: each takes a prefix of the whitened vectors.
+
+\section{Bound A: the oracle}
+
+\subsection{The likelihood ratio}
+
+With $\mu$ known, $x\mid y=1\sim\N(\mu,\Sigma)$ and $x\mid y=0\sim\N(0,\Sigma)$. Then
+\begin{equation}
+  \Lambda(x) = -\tfrac12(x-\mu)\T\Sigma^{-1}(x-\mu) + \tfrac12 x\T\Sigma^{-1}x
+  = \mu\T\Sigma^{-1}x - \tfrac12 d^2,\qquad d^2 = \mu\T\Sigma^{-1}\mu = \|v\|^2.
+\end{equation}
+$\Lambda$ is linear in $x$, hence Gaussian, with $\mathrm{Var}\,\Lambda = \mu\T\Sigma^{-1}\Sigma\Sigma^{-1}\mu = d^2$ and
+\begin{equation}
+  \Lambda\mid y=1 \sim \N\!\big(\tfrac12 d^2,\ d^2\big), \qquad \Lambda\mid y=0 \sim \N\!\big(-\tfrac12 d^2,\ d^2\big).
+\end{equation}
+$\Lambda$ is a sufficient statistic, so $I(y;x)=I(y;\Lambda)$.
+
+\subsection{The information}
+
+Substituting into \eqref{eq:hcond}, with $z\sim\N(0,1)$ and $c=\logit\pi$,
+\begin{equation}
+  A(d^2) = h_2(\pi) - \frac{1}{\ln2}\Big(\pi\,\E\,\splus\!\big(-(\tfrac12d^2 + d z + c)\big)
+  + (1-\pi)\,\E\,\splus\!\big(-\tfrac12d^2 + d z + c\big)\Big).
+\end{equation}
+Each expectation is a one-dimensional Gaussian integral, evaluated by Gauss--Hermite quadrature
+(\code{swarm\_mi.h\_gauss}). $A$ increases monotonically from 0 at $d^2=0$ to $h_2(\pi)$ as $d^2\to\infty$.
+
+\subsection{Computation}
+\begin{enumerate}
+  \item Fit the ridge models; compute $r^f$, $r^n$ and $\mu=r^f-r^n$ for each paired seed.
+  \item Build $\Sigma$ over the window from \eqref{eq:sigma}, factor it once, and solve $v=L^{-1}\mu$.
+  \item At time $t$: $d^2(t)=\|v_{1:p(t)}\|^2$ and $A(t)=A(d^2(t))$. A seed not yet armed at $t$ has
+        $d^2=0$ and $A=0$.
+  \item Report the mean over seeds. As a check, the Monte Carlo estimator of Section~\ref{sec:mc}
+        applied to $\Lambda$ reproduces the closed form to within its standard error.
+\end{enumerate}
+
+\section{Bound D: the catalog's fault model}
+
+\subsection{The detector's generative model}
+
+D knows only what the spec's fault catalog says and the vehicle's own telemetry. Its model of the
+data is:
+\begin{align}
+  y &\sim \mathrm{Bernoulli}(\pi),\\
+  j=(\tau,\text{prof}) \mid y=1 &\sim \pi_j \quad\text{(onset and profile)},\\
+  \theta \mid j &\sim \N(\bar\theta,\,P),\\
+  x \mid y=1,j,\theta &\sim \N(B_j\theta,\,\Sigma), \qquad x\mid y=0 \sim \N(0,\Sigma).
+\end{align}
+$B_j\in\R^{N\times q}$ is the response of the residual to a unit magnitude for onset $\tau$ and
+profile prof; $q\in\{1,2,3\}$ is the number of amplitudes. The prior on the onset is the spec's:
+$\tau = t_{\text{take}} - \ell$, $\ell\sim U(5700, 11400)$~s, with the take time known. Candidates are every
+sample for a step (so the true arm is always one) and every 5~min for a ramp, with equal weight per
+(onset, profile); the profile set is the catalog's (step, and a 6~h ramp where allowed). The magnitude
+prior is $\bar\theta$ from the catalog and $P=\mathrm{diag}\big((0.25\,\bar\theta)^2\big)$, except
+for F7 (Section~\ref{sec:bases}).
+
+\subsection{Marginal likelihood of one component}
+
+Integrating out $\theta$, $x\mid j\sim\N(B_j\bar\theta,\ \Sigma + B_jPB_j\T)$. Whitening with $L$,
+\begin{equation}
+  w\mid j \sim \N\big(m_j,\ I + U_jU_j\T\big),\qquad m_j = L^{-1}B_j\bar\theta,\quad U_j = L^{-1}B_jP^{1/2},
+\end{equation}
+and $w\mid y=0\sim\N(0,I)$.
+
+\begin{proposition}[Component log-likelihood ratio]
+With $e = w - m_j$ and $G=I_q+U_j\T U_j$,
+\begin{equation}\label{eq:lambdaj}
+  \lambda_j(w) = \log\frac{\N(w;\,m_j,\,I+U_jU_j\T)}{\N(w;\,0,\,I)}
+  = \tfrac12\Big[\|w\|^2 - \|e\|^2 + (U_j\T e)\T G^{-1}(U_j\T e) - \log\det G\Big].
+\end{equation}
+\end{proposition}
+\begin{proof}
+By the Woodbury identity, $(I+UU\T)^{-1} = I - U(I+U\T U)^{-1}U\T$, so
+$e\T(I+UU\T)^{-1}e = \|e\|^2 - (U\T e)\T G^{-1}(U\T e)$. By the matrix determinant lemma,
+$\det(I_N+UU\T)=\det(I_q+U\T U)=\det G$. The log density ratio is
+$-\tfrac12 e\T(I+UU\T)^{-1}e - \tfrac12\log\det(I+UU\T) + \tfrac12\|w\|^2$.
+\end{proof}
+
+Only $q\times q$ systems are solved per component, and $m_j$, $U_j$ for every component are whitened
+together with $\mu$ in one triangular solve. By Section~\ref{sec:prefix}, each evaluation time uses a
+prefix of these whitened columns.
+
+\subsection{The mixture}
+
+The detector's log-likelihood ratio is the mixture over components,
+\begin{equation}
+  \Lambda(w) = \log\sum_j \pi_j\,e^{\lambda_j(w)},
+\end{equation}
+computed with log-sum-exp. A component whose onset lies after $t$ has $B_j=0$ on the window, so
+$m_j=0$, $U_j=0$ and $\lambda_j\equiv0$: it stays in the sum with its prior weight. This is what
+makes $y$ mean ``this seed has the fault'' at every $t$, including times before it has armed.
+$\sigma(\Lambda+\logit\pi)$ is then the exact posterior of the catalog model.
+
+\subsection{Information by Monte Carlo}\label{sec:mc}
+
+A Gaussian mixture has no closed-form $H(y\mid x)$, so \eqref{eq:hcond} is estimated with paired draws
+$\varepsilon_i\sim\N(0,I)$, $i=1,\dots,n$ (1000 per seed for the MLP faults, 2000 for F1 and F7):
+\begin{equation}
+  w^{(0)}_i=\varepsilon_i,\qquad w^{(1)}_i = v + \varepsilon_i,\qquad
+  a^{(c)}_i = \Lambda\big(w^{(c)}_i\big) + \logit\pi .
+\end{equation}
+The faulted draws use the \emph{true} whitened signature $v=L^{-1}\mu$: the data come from the real
+fault, and only the detector's model is the catalog's. With
+\begin{equation}
+  g_i = \frac{1}{\ln2}\Big(\pi\,\splus\!\big(-a^{(1)}_i\big) + (1-\pi)\,\splus\!\big(a^{(0)}_i\big)\Big),
+  \qquad \hat D = h_2(\pi) - \bar g,
+\end{equation}
+$\bar g$ is an unbiased estimator of the cross-entropy, so $\hat D$ estimates $\hat I$ of
+Lemma~\ref{lem:ce}. The same draws serve A's Monte Carlo check and every bound computed in the run,
+which lowers the variance of their differences.
+
+\subsection{Standard errors}
+
+Per seed $s$, the Monte Carlo standard error is $\mathrm{se}_s = \mathrm{sd}(g_i)/\sqrt n$; the
+paired form already accounts for the correlation between the two classes in draw $i$. The reported
+value is a mean over $S$ seeds, an estimate of the expectation over seeds (environment, onset and
+noise). Two errors are reported:
+\begin{equation}
+  \mathrm{se}_{\mathrm{MC}} = \frac{1}{S}\sqrt{\textstyle\sum_s \mathrm{se}_s^2},\qquad
+  \mathrm{se}_{\text{seeds}} = \frac{\mathrm{sd}_s(\hat D_s)}{\sqrt S}.
+\end{equation}
+By the law of total variance, $\mathrm{se}_{\text{seeds}}$ contains the Monte Carlo part as well as
+the variation between seeds. It is the right error for asking whether the population value is
+below zero. The paired gap $A-D$ is given its own error over seeds, $\mathrm{sd}_s(A_s-\hat D_s)/\sqrt S$.
+
+\subsection{The evaluation time axis}
+
+Lemma~\ref{lem:ce} guarantees $\hat I\ge0$ (up to estimation error) only if the evaluation draws
+$(x,y)$ from the joint distribution the posterior assumes. The detector assumes $\tau$ follows the
+spec prior given the take time. Two ways of choosing $t$:
+
+\begin{itemize}
+  \item \emph{Relative to arm}, $t=\tau+h$. Then, given $y=1$, the onset is exactly $t-h$: a point
+    mass, not the prior. The evaluation leaks the onset, the posterior is misspecified with respect to
+    it, and $\hat I$ can be negative even for a correct signature model. (On mag\_bias ramp, D was
+    $-0.03$~bits at arm $+0.5$~h this way.)
+  \item \emph{Relative to the take}, $t=t_{\text{take}}+h$ with $h\in\{-2.5,-2,-1.5,-1,0,2,6,24\}$~h.
+    The onsets of the seeds then follow the prior, independently of $t$. With a correct signature
+    model the posterior is exact and $\hat I=I\ge0$. Early times have some seeds not yet armed; they
+    contribute their share of the population.
+\end{itemize}
+
+Both A and D are scored on the take-relative axis; A is also reported on the arm-relative axis,
+where it has no onset to leak.
+
+\section{Fault bases}\label{sec:bases}
+
+Let $s_{\text{prof}}(u)$ be the profile at time $u$ after onset: $\mathbb{1}[u\ge0]$ for a step, and
+$\min(u/t_r,1)\,\mathbb{1}[u\ge0]$ for a ramp with $t_r=6$~h. Telemetry is taken from the fault-free
+run of the same seed for both hypotheses, except where stated.
+
+\begin{description}
+  \item[F1, pack resistance $\times3$ (ramp).] The pack satisfies $V^2 - \mathrm{OCV}\,V - P R=0$ with
+    $I=P/V$ (positive charging), so $V=\mathrm{OCV}+IR$. At fixed current, a resistance change
+    $\Delta R(t)$ moves the voltage by $I\,\Delta R(t)$. One amplitude: $B_\tau(t)=I(t)\,s(t-\tau)$,
+    $\bar\theta=(m-1)R_0=2R_0$.
+  \item[F7, MLI degradation ($\alpha,\varepsilon\times3$ at bus\_px, capped at 1; step).] The network
+    $C\dot T = -(\mathcal L + \mathrm{diag}(4\varepsilon A\sigma T_0^3))(T-T_0) + Q$ is linearized at
+    $T_0=290$~K, $\dot x = -\mathcal A x + e_{\text{px}}\,u/C_{\text{px}}$, and Euler-stepped at the 30~s tick from
+    each onset. Two amplitudes enter through $u$: a constant heat and a heat gated by the sunlit flag.
+    The constant term's prior mean is the added IR absorption minus the added emission,
+    \[
+      \begin{aligned}\Delta Q_{\text{IR}} - \Delta Q_{\text{emit}} &= \Delta\varepsilon\big(A_{\text{src}}\,q_{\text{IR}}\,F\,(R_E/(R_E+h))^2 - A_{\text{rad}}\,\sigma T_0^4\big)\\ &\approx -13.6~\text{W},\end{aligned}
+    \]
+    with prior sd half its size. The sunlit term is the added albedo absorption,
+    $\Delta\alpha\,A_{\text{src}}\,a\,S\,(R_E/(R_E+h))^2\approx35$~W, which depends on attitude; its prior
+    mean is 0 and its sd that value. ($h=500$~km in the scaling.)
+  \item[gyro\_bias ($5\times10^{-4}$~rad/s per axis; step or ramp).] Additive on each rate axis:
+    $B_\tau = I_3\,s(t-\tau)$, $q=3$, $\bar\theta$ in the detector's units.
+  \item[mag\_bias (300~nT per axis; step or ramp).] Residual columns $x,y,z,|B|$. A small bias $b$
+    moves the axes by $b$ and the magnitude by $|B+b|-|B|\approx\hat B\cdot b$, with $\hat B$ the
+    measured field direction. $q=3$: rows $I_3\,s$ for the axes and $\hat B(t)\T s$ for the magnitude.
+  \item[gnss\_jump (10~m per axis; step or ramp).] The residual is the fix minus the onboard filter's
+    solution, and the filter absorbs part of an offset into its state. For each candidate onset the
+    onboard filter is rerun on the fault-free fixes from 2~h before the first candidate, with and
+    without a 1~m offset on every axis from $\tau$. Assuming the filter is linear in its fixes, the
+    basis is $s(t-\tau)\mathbf 1 - (\hat x_{\text{offset}}-\hat x_{\text{nominal}})$, $q=1$.
+  \item[F4, wheel torque constant $\times0.5$ (step).] The residual on the faulted wheel's momentum
+    change moves by $(k'-k)\,u'$, with $u'$ the command \emph{under the fault}, because the controller
+    reacts to the weak wheel. $u'$ is read from the faulted run's own detector inputs, which a detector
+    also sees. $B_\tau=u'(t)\,s(t-\tau)$ on that wheel, $\bar\theta=(m-1)k=-0.5k$.
+\end{description}
+
+\subsection{Capture}
+
+For each seed, let $j^\ast$ be the true profile and the latest candidate at or before arm. The
+\emph{capture} is the fraction of the whitened oracle signature in the span of D's basis there,
+\begin{equation}
+  \kappa = \frac{\|\Pi_{[m_{j^\ast},\,U_{j^\ast}]}\,v\|^2}{\|v\|^2},
+\end{equation}
+with $\Pi$ the orthogonal projection. $\kappa=1$ when some $\theta$ reproduces the signature
+exactly; it does not test that $\theta$ is plausible under the prior, or its sign. Measured capture
+was at least 0.987 for all six faults (0.9998 for mag\_bias).
+
+\section{Reading A and D}
+
+\begin{center}
+\begin{tabular}{@{}lll@{}}
+\toprule
+ & A & D \\
+\midrule
+Onset & known & spec prior \\
+Shape and channel pattern & exact ($\mu$) & catalog physics and telemetry \\
+Magnitude & exact & catalog value $\pm25\%$ \\
+Profile & known & mixture over the catalog's shapes \\
+Statistic & linear, $\mu\T\Sigma^{-1}x$ & mixture of quadratic scores \eqref{eq:lambdaj} \\
+Information & closed form & Monte Carlo, $\hat I\le I$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+$A-D$ is the worth of the oracle to a detector designed from the spec; $D$ minus what a trained
+detector's posterior achieves is what that detector leaves unused. On mag\_bias ramp (15 seeds),
+$A-D$ peaks at $0.040\pm0.005$~bits on own inputs and $0.059\pm0.010$ with peers, both in the hour or two
+around onset. D was $-0.003\pm0.0003$~bits at take $-2.5$~h on own inputs, while B (true signature,
+unknown onset) was $+0.0002\pm0.0004$, which places that small negative in D's signature model, not
+in the scoring.
+
+\section{Assumptions}
+
+\begin{itemize}
+  \item \textbf{Gaussian additive noise} with the covariance \eqref{eq:sigma}, the same under both
+    hypotheses. A detector exploiting non-Gaussian structure could exceed these bounds.
+  \item \textbf{Linear residuals.} The bounds apply to detectors working from the ridge residual of
+    the given inputs; a nonlinear model of the nominal signal could leave a smaller residual.
+  \item \textbf{Estimated covariance.} $\Sigma$ comes from 35 seeds; long windows rely on the 30~h lag
+    cutoff and the offset term.
+  \item \textbf{Linearizations} in D: the thermal network at 290~K, the navigation filter's response to
+    its fixes, and fixed current for F1.
+  \item \textbf{Telemetry from the fault-free run} in D's bases (except F4's command).
+  \item \textbf{Finite seeds.} Means over 10--30 seeds; differences of about 0.02~bits are within the
+    error over seeds.
+\end{itemize}
+
+\end{document}
