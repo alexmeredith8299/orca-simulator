@@ -17,13 +17,23 @@ python scripts/onset_bound.py d OUT.json F1,F7,gyro_bias,mag_bias,gnss_jump,F4
 
 ## 1. The question each bound answers
 
-The detector must say whether the fault has armed by the evaluation time t = arm + h, at
-horizons h = 0.5, 1, 2, 6 and 24 h. The prior is P(y = 1) = π = 0.1, so H(y) = 0.469 bits. Each
-bound is the mutual information I(y; x) = H(y) - H(y | x) in bits, where x is the residual series
-up to t.
+The detector must say whether this seed has the fault (y = 1) from the residual series x up to
+an evaluation time t. The prior is P(y = 1) = π = 0.1, so H(y) = 0.469 bits. Each bound is the
+mutual information I(y; x) = H(y) - H(y | x) in bits.
 
 - Under y = 0, x is noise.
-- Under y = 1, x is noise plus the fault's signature.
+- Under y = 1, x is noise plus the fault's signature, which is zero until the fault arms.
+
+**Evaluation times are measured from the take:** t = take + h for h = -2.5, -2, -1.5, -1, 0, 2, 6
+and 24 h (`CLOCK_H`). The onset prior spans take - 3.17 h to take - 1.58 h, so at the early times
+only some seeds are armed (the tables report how many). On this axis the onset is distributed
+exactly as the detector's prior says, so for a correctly specified Bayes detector I(y; x) is a
+true mutual information and cannot be negative beyond Monte Carlo noise.
+
+An earlier version scored at t = arm + h, a fixed time after each seed's own arm. That design tells
+the evaluation the onset, while B and D's posteriors assume the spec prior. The mismatch made
+their information negative (mag_bias ramp, own inputs: D = -0.03 bits at arm + 0.5 h). A is still
+also reported at arm + h (`arm_h`), as in the earlier tables.
 
 The noise is the same for both bounds. Only the detector's knowledge of the signature differs.
 
@@ -102,7 +112,8 @@ where d² = μᵀ Σ⁻¹ μ = |L⁻¹μ|². Then:
 
 - A = H(y) - H(y | x) = `swarm_mi.h_gauss(π, d²)`.
 - H(y | x) is a one-dimensional integral of the logistic loss over these two Gaussians.
-- d² at horizon h is the squared norm of the whitened prefix through arm + h.
+- d² at time t is the squared norm of the whitened prefix through t (0 if the seed is not yet
+  armed, so A = 0 for that seed).
 
 The reported value is the mean of A over seeds. In stages `f1f7` and `nn`, a Monte Carlo
 estimate (`A_mc`) checks the closed form; it agrees to about 0.005 bits.
@@ -121,9 +132,12 @@ profile, each written as
 - **Onset prior.** The spec's prior, as in B: arm = take - lead, with lead ~ U(5700, 11400) s
   (`scenario.fault_lead_s`) and the take time known.
 - **Candidates.**
-  - One onset candidate at every sample in that range, so the true arm is always a candidate.
+  - For a step, one onset candidate at every sample in that range, so the true arm is always a
+    candidate. For a ramp, one every 5 min (`RAMP_CAND_S`): a 6 h ramp barely changes over a
+    few ticks, and this cuts the cost about tenfold.
   - With equal weight per (profile, onset).
-  - At horizon h, only candidates before arm + h count, renormalized.
+  - At time t, candidates after t have no signal yet, so their LLR is exactly 0. They stay in
+    the mixture with their prior weight.
 - **Profiles.** The catalog's `shapes` (step, and ramp over t_r = 6 h), or its single profile.
 
 ### Bases per fault (`comps_simple`, `thermal_basis`, `gnss_filter_response`)
@@ -197,12 +211,22 @@ A mixture has no closed form, so H(y | x) is estimated by Monte Carlo.
 - Under y = 0, w = ε. Under y = 1, w = L⁻¹μ + ε: the true oracle signature plus noise.
 - The data always comes from the real fault; only the detector's model is the catalog's.
 - With a = Λ + logit π, H(y | x) is estimated by π · mean softplus(-a₁) + (1 - π) ·
-  mean softplus(a₀), converted to bits (`cond_h_bits`).
+  mean softplus(a₀), converted to bits (`info_se`).
 - D = H(y) - H(y | x).
 
-Both classes use the same draws ε, which lowers the variance of A - D. If D's model is wrong
-enough, its posterior is confidently wrong and D can be negative. That is a real finding about
-the model, not noise.
+Both classes use the same draws ε, which lowers the variance of A - D.
+
+**Error bars.** Each value carries two standard errors (`summarize`):
+
+- `_se_mc`, the Monte Carlo part. Per seed, the paired per-draw loss π·softplus(-a₁,i) +
+  (1 - π)·softplus(a₀,i) has a standard error sd/√n over the draws. The seeds' errors combine as
+  √(Σ se²)/S on the mean over S seeds. It is typically 0.0002 to 0.002 bits.
+- `_se`, the total over seeds: sd of the per-seed values / √S. It also includes how the onset,
+  telemetry and noise realisation differ between seeds. It is the right error for asking whether
+  the population value is below zero. `A-D_se` is the same for the paired gap.
+
+A D that is clearly below zero against `_se` means D's model is misspecified: its posterior is
+confidently wrong on average. That is a real finding about the model, not noise.
 
 ### Capture diagnostic
 
@@ -224,7 +248,7 @@ from three sources:
 
 | | A | D |
 |---|---|---|
-| Onset | known | spec prior, every sample a candidate |
+| Onset | known | spec prior; candidates every sample (step) or 5 min (ramp) |
 | Shape and channel pattern | exact (μ) | catalog physics and telemetry |
 | Magnitude | exact | catalog value ± 25 % |
 | Profile (step or ramp) | known | mixture over the catalog's shapes |
@@ -240,7 +264,12 @@ would not.
 - **Onset grid.** An earlier version used candidates every 300 s. On the 30 s grid, a strong
   step then has its template off by a few ticks. The posterior became confidently wrong:
   mag_bias step (own) gave B = -0.36 bits at 0.5 h, and F4's B levelled off at 0.34 bits.
-  Candidates are now every sample. B and C for the MLP faults are being rerun on that grid.
+  Step candidates are now every sample. B and C for the MLP faults still need a rerun on that
+  grid and on the take-relative axis.
+- **Residual misspecification.** On mag_bias ramp (own inputs), D is still -0.003 bits at
+  take - 2.5 h, when 5 of 15 seeds are armed, and that is clearly below zero against its error.
+  Possible causes are the 5 min ramp grid, the ±25 % magnitude prior and the fault-free telemetry.
+  B on the same axis would separate the scoring from D's model.
 - **Linearity.** Three pieces assume linearity:
   - F7: the network is linearized at 290 K;
   - gnss_jump: the filter's response is taken as linear in its fixes;

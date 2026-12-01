@@ -56,6 +56,49 @@ PI = sm.PI
 HY = float(sm.h2(PI))
 LOGIT_PI = float(np.log(PI / (1.0 - PI)))
 CAND_S = 30.0  # candidate onset spacing: every sample, so the true arm is a candidate
+RAMP_CAND_S = 300.0  # a 6 h ramp barely changes over a few ticks, so D's ramps use 5 min
+# Evaluation times [h] relative to the take. The onset prior spans take - 3.17 h to take - 1.58 h.
+# On this clock axis the detector's onset prior is the one the seeds were drawn from, so a Bayes
+# detector's information is a true mutual information (>= 0 up to Monte Carlo noise).
+CLOCK_H = (-2.5, -2.0, -1.5, -1.0, 0.0, 2.0, 6.0, 24.0)
+
+
+def clock_ends(t, t_take):
+    """Sample index one past the last sample at or before each clock time; None past the run."""
+    out = []
+    for h in CLOCK_H:
+        te = t_take + h * 3600.0
+        out.append(int(np.searchsorted(t, te, side="right")) if te <= t[-1] else None)
+    return out
+
+
+def cand_sets(t, t_take, profiles):
+    """Candidate onset samples per profile over the spec prior: every sample for a step, every
+    RAMP_CAND_S for a ramp."""
+    rng = np.flatnonzero((t >= t_take - LEAD_HIGH) & (t <= t_take - LEAD_LOW))
+    dt = float(t[1] - t[0])
+    return {prof: rng[::max(1, round((CAND_S if prof == "step" else RAMP_CAND_S) / dt))]
+            for prof in profiles}
+
+
+def info_se(lam1, lam0):
+    """I = H(y) - cross-entropy [bits] from mixture LLRs on paired draws (draw i of each class
+    uses the same noise), and the Monte Carlo standard error of that estimate."""
+    a1, a0 = lam1 + LOGIT_PI, lam0 + LOGIT_PI
+    g = (PI * np.logaddexp(0.0, -a1) + (1.0 - PI) * np.logaddexp(0.0, a0)) / np.log(2.0)
+    return HY - float(g.mean()), float(g.std(ddof=1) / np.sqrt(len(g)))
+
+
+def mix(ll, logw, log_rest):
+    """log sum_j w_j exp(ll_j) over the active components, plus the inactive ones (onset after
+    the evaluation time: no signal yet, so their LLR is exactly 0) with total log weight
+    log_rest (None if there are none)."""
+    lam = np.logaddexp.reduce(np.asarray(ll) + np.asarray(logw)[:, None], axis=0)
+    return lam if log_rest is None else np.logaddexp(lam, log_rest)
+
+
+def put(row, key, lam1, lam0):
+    row[key], row[key + "_se"] = info_se(lam1, lam0)
 
 
 def ffill(a):
@@ -87,23 +130,17 @@ def shifted(dlt, ii, c, keep):
     return m.reshape(-1)[keep]
 
 
-def cond_h_bits(lam1, lam0):
-    """H(y | x) [bits] from the mixture LLRs under y = 1 and y = 0 draws."""
-    a1, a0 = lam1 + LOGIT_PI, lam0 + LOGIT_PI
-    return float((PI * np.mean(np.logaddexp(0.0, -a1))
-                  + (1.0 - PI) * np.mean(np.logaddexp(0.0, a0))) / np.log(2.0))
-
-
 def seed_info(job):
-    """Information [bits] of A (closed form and Monte Carlo), B and C at each horizon."""
+    """Per clock time: A (closed form, and Monte Carlo on the same draws), B and C with their Monte
+    Carlo standard errors; and A at the arm-relative horizons for reference."""
     seed, mu, others, nm, reg, t, i_arm, t_take, hp, pre, n_mc = job
     n = len(mu)
     dt = float(t[1] - t[0])
     stride = max(1, round(CAND_S / dt))
     cands = np.flatnonzero((t >= t_take - LEAD_HIGH) & (t <= t_take - LEAD_LOW))[::stride]
-    hab = [i_arm + h for h in hp]
-    valid = [h <= n for h in hab]
-    i_end = max([h for h, v in zip(hab, valid, strict=True) if v], default=i_arm + 1)
+    ends = clock_ends(t, t_take)
+    hab = [i_arm + h if i_arm + h <= n else None for h in hp]
+    i_end = max([e for e in [*ends, *hab] if e is not None], default=i_arm + 1)
     idx = np.arange(max(0, cands[0] - pre), i_end)
     fin = np.isfinite(mu[idx])
     rows = fin.any(axis=1)
@@ -131,22 +168,34 @@ def seed_info(job):
     ve = v[:, 1 + 2 * nc:].reshape(len(v), nc, r)
     rng = np.random.default_rng(seed)
     eps = rng.standard_normal((len(v), n_mc))
-    out = []
-    for h_end, ok in zip(hab, valid, strict=True):
-        if not ok:
-            out.append(None)
+    pos = lambda e: int(cum[np.searchsorted(ii, e)])  # noqa: E731
+    arm = []
+    for e in hab:
+        d2 = float(v_true[:pos(e)] @ v_true[:pos(e)]) if e is not None else None
+        arm.append(None if d2 is None else {"d2": d2, "A": HY - float(sm.h_gauss(PI, d2))})
+    clock = []
+    for h_end in ends:
+        if h_end is None:
+            clock.append(None)
             continue
-        p = int(cum[np.searchsorted(ii, h_end)])
+        p = pos(h_end)
         cs = np.flatnonzero(cands < h_end)
+        n_rest = nc - len(cs)
+        log_rest = np.log(n_rest / nc) if n_rest else None
+        logw = np.full(len(cs), -np.log(nc))
         vt = v_true[:p]
         d2 = float(vt @ vt)
-        lam = {"A": [], "B": [], "C": []}
+        lam = {"A_mc": [], "B": [], "C": []}
         for cls in (1, 0):
             w = eps[:p] + (vt[:, None] if cls else 0.0)
-            lam["A"].append(vt @ w - 0.5 * d2)
+            lam["A_mc"].append(vt @ w - 0.5 * d2)
+            if not len(cs):
+                lam["B"].append(np.zeros(n_mc))
+                lam["C"].append(np.zeros(n_mc))
+                continue
             b = vb[:p, cs]
             llb = b.T @ w - 0.5 * np.sum(b * b, axis=0)[:, None]
-            lam["B"].append(np.logaddexp.reduce(llb, axis=0) - np.log(len(cs)))
+            lam["B"].append(mix(llb, logw, log_rest))
             ww = np.sum(w * w, axis=0)
             llc = []
             for c in cs:
@@ -158,24 +207,43 @@ def seed_info(job):
                 quad = np.sum(ue * linalg.cho_solve(cg, ue), axis=0)
                 logdet = 2.0 * np.sum(np.log(np.diag(cg[0])))
                 llc.append(0.5 * (ww - np.sum(e * e, axis=0) + quad - logdet))
-            lam["C"].append(np.logaddexp.reduce(np.array(llc), axis=0) - np.log(len(cs)))
-        row = {"d2": d2, "A": HY - float(sm.h_gauss(PI, d2))}
+            lam["C"].append(mix(llc, logw, log_rest))
+        row = {"d2": d2, "armed": bool(i_arm < h_end), "A": HY - float(sm.h_gauss(PI, d2))}
         for key, (l1, l0) in lam.items():
-            row[key if key != "A" else "A_mc"] = HY - cond_h_bits(l1, l0)
-        out.append(row)
-    return seed, out
+            put(row, key, l1, l0)
+        clock.append(row)
+    return seed, {"clock": clock, "arm": arm}
 
 
-def summarize(rows):
-    """Mean information per horizon over seeds."""
-    summ = {}
+def summarize(rows, keys):
+    """Mean over seeds per clock time, with two standard errors of each mean:
+    `_se_mc`, the Monte Carlo part (from the draws); `_se`, the total over seeds (Monte Carlo plus
+    the seed-to-seed spread of onset, telemetry and noise realisation), sd / sqrt(n). For each
+    weaker bound X, `A-X` is the paired mean gap and `A-X_se` its standard error over seeds."""
+    clock = {}
+    for j, hh in enumerate(CLOCK_H):
+        ok = [r["clock"][j] for r in rows if r["clock"][j] is not None]
+        if not ok:
+            continue
+        nn = len(ok)
+        e = {"n_seeds": nn, "armed": sum(o["armed"] for o in ok)}
+        for k in ["A", *keys]:
+            x = np.array([o[k] for o in ok])
+            e[k] = float(x.mean())
+            e[k + "_se"] = float(x.std(ddof=1) / np.sqrt(nn)) if nn > 1 else None
+            if k + "_se" in ok[0]:
+                e[k + "_se_mc"] = float(np.sqrt(sum(o[k + "_se"] ** 2 for o in ok)) / nn)
+            if k != "A":
+                dlt = np.array([o["A"] - o[k] for o in ok])
+                e["A-" + k] = float(dlt.mean())
+                e["A-" + k + "_se"] = float(dlt.std(ddof=1) / np.sqrt(nn)) if nn > 1 else None
+        clock[hh] = e
+    arm = {}
     for j, hh in enumerate(sm.HORIZONS_H):
-        ok = [r[j] for r in rows if r[j] is not None]
+        ok = [r["arm"][j] for r in rows if r["arm"][j] is not None]
         if ok:
-            summ[hh] = {"n_seeds": len(ok),
-                        **{key: float(np.mean([o[key] for o in ok]))
-                           for key in ("A", "A_mc", "B", "C")}}
-    return summ
+            arm[hh] = {"n_seeds": len(ok), "A": float(np.mean([o["A"] for o in ok]))}
+    return {"clock_h": clock, "arm_h": arm}
 
 
 def run_jobs(per_seed, nm, hp, pre, n_mc, workers):
@@ -189,8 +257,8 @@ def run_jobs(per_seed, nm, hp, pre, n_mc, workers):
         for fu in as_completed([ex.submit(seed_info, j) for j in jobs]):
             seed, row = fu.result()
             rows.append(row)
-            print("seed", seed, json.dumps(row[1]), flush=True)
-    return summarize(rows)
+            print("seed", seed, json.dumps(row["clock"][3]), flush=True)
+    return summarize(rows, ["A_mc", "B", "C"])
 
 
 def stage_f1f7(out: Path):
@@ -279,7 +347,7 @@ def shape(profile: str, lag_s, t_r_s):
     return np.clip(lag / t_r_s, 0.0, 1.0) * (lag >= 0)
 
 
-def gnss_filter_response(seed: int, sat: str, t, cands, profiles, warmup_s=7200.0):
+def gnss_filter_response(seed: int, sat: str, t, cands: dict, warmup_s=7200.0):
     """The onboard filter's own response to the catalog's position offset: fix minus solution
     with the offset on every axis from each candidate onset, minus the same without it, on the
     fault-free fixes (the filter is near linear in its fixes, so this is what the filter does to
@@ -296,13 +364,14 @@ def gnss_filter_response(seed: int, sat: str, t, cands, profiles, warmup_s=7200.
     m = SeedData(mlb.NONE / f"seed_{seed:05d}").measurements(sat)
     r = np.stack([m[f"gnss_r_{a}_km_meas"] for a in "xyz"], axis=1)
     v = np.stack([m[f"gnss_v_{a}_km_s_meas"] for a in "xyz"], axis=1)
-    fix = np.flatnonzero(np.isfinite(r[:, 0]) & (t >= t[min(cands)] - warmup_s))
+    first = min(int(c[0]) for c in cands.values())
+    fix = np.flatnonzero(np.isfinite(r[:, 0]) & (t >= t[first] - warmup_s))
     ts = t[fix]
     no_cmd = (ts[:1], np.zeros((1, 3)))
     base = navigate(view, model, ts, r[fix], v[fix], *no_cmd)
     _GNSS.update(view=view, model=model, ts=ts, r=r[fix], v=v[fix], no_cmd=no_cmd, base=base,
                  t=t, fix=fix, t_r=float(catalog("gnss_jump")["t_r_s"]))
-    keys = [(prof, int(c)) for prof in profiles for c in cands]
+    keys = [(prof, int(c)) for prof, cs in cands.items() for c in cs]
     with ProcessPoolExecutor(GNSS_WORKERS) as ex:      # forked: the workers inherit _GNSS
         return dict(zip(keys, ex.map(_gnss_one, keys, chunksize=8), strict=True))
 
@@ -365,11 +434,9 @@ def comps_simple(fault, t, i_arm, t_take, tele):
     cat = catalog(fault)
     t_r = float(cat.get("t_r_s", 0.0))
     profiles = cat.get("shapes", [cat["profile"]])
-    dt = float(t[1] - t[0])
-    stride = max(1, round(CAND_S / dt))
-    cands = np.flatnonzero((t >= t_take - LEAD_HIGH) & (t <= t_take - LEAD_LOW))[::stride]
+    sets = cand_sets(t, t_take, profiles)
     comps = []
-    for prof in profiles:
+    for prof, cands in sets.items():
         for c in cands:
             lag = t - t[c]
             if fault == "F1":
@@ -398,13 +465,14 @@ def comps_simple(fault, t, i_arm, t_take, tele):
 
 
 def seed_info_d(job):
-    """A (closed form) and D, the catalog-model mixture, at each horizon; and how much of the
-    whitened oracle signature the true component's span holds (`capture`)."""
-    seed, mu, comps, true_prof, nm, reg, _, i_arm, hp, pre, n_mc = job
+    """Per clock time: A (closed form and Monte Carlo) and D, the catalog-model mixture, with
+    Monte Carlo standard errors; A at the arm-relative horizons; and how much of the whitened
+    oracle signature the true component's span holds (`capture`, at the last clock time)."""
+    seed, mu, comps, true_prof, nm, reg, t, i_arm, t_take, hp, pre, n_mc = job
     n = len(mu)
-    hab = [i_arm + h for h in hp]
-    valid = [h <= n for h in hab]
-    i_end = max([h for h, v in zip(hab, valid, strict=True) if v], default=i_arm + 1)
+    ends = clock_ends(t, t_take)
+    hab = [i_arm + h if i_arm + h <= n else None for h in hp]
+    i_end = max([e for e in [*ends, *hab] if e is not None], default=i_arm + 1)
     c0 = min(c for c, *_ in comps)
     idx = np.arange(max(0, c0 - pre), i_end)
     fin = np.isfinite(mu[idx])
@@ -424,25 +492,35 @@ def seed_info_d(job):
         cols += [flat(mean[:, :, None]), flat(devs)]
         spans.append((start, devs.shape[2]))
     v = linalg.solve_triangular(L, np.hstack(cols), lower=True)
-    del L
+    del L, cols
     vt_all = v[:, 0]
     true_c = max((c for c, _, p, *_ in comps if p == true_prof and c <= i_arm), default=c0)
     rng = np.random.default_rng(seed)
     eps = rng.standard_normal((len(v), n_mc))
-    out, capture = [], None
-    for h_end, ok in zip(hab, valid, strict=True):
-        if not ok:
-            out.append(None)
+    pos = lambda e: int(cum[np.searchsorted(ii, e)])  # noqa: E731
+    arm = []
+    for e in hab:
+        d2 = float(vt_all[:pos(e)] @ vt_all[:pos(e)]) if e is not None else None
+        arm.append(None if d2 is None else {"d2": d2, "A": HY - float(sm.h_gauss(PI, d2))})
+    clock, capture = [], None
+    for h_end in ends:
+        if h_end is None:
+            clock.append(None)
             continue
-        p = int(cum[np.searchsorted(ii, h_end)])
+        p = pos(h_end)
         vt = vt_all[:p]
         d2 = float(vt @ vt)
         allowed = [j for j, (c, *_) in enumerate(comps) if c < h_end]
+        w_rest = sum(comps[j][1] for j in range(len(comps)) if comps[j][0] >= h_end)
+        log_rest = np.log(w_rest) if w_rest > 0 else None
         logw = np.log([comps[j][1] for j in allowed])
-        logw -= np.logaddexp.reduce(logw)
-        lam = []
+        lam_a, lam_d = [], []
         for cls in (1, 0):
             w = eps[:p] + (vt[:, None] if cls else 0.0)
+            lam_a.append(vt @ w - 0.5 * d2)
+            if not allowed:
+                lam_d.append(np.zeros(n_mc))
+                continue
             ww = np.sum(w * w, axis=0)
             ll = []
             for j in allowed:
@@ -456,37 +534,36 @@ def seed_info_d(job):
                 quad = np.sum(ue * linalg.cho_solve(cg, ue), axis=0)
                 logdet = 2.0 * np.sum(np.log(np.diag(cg[0])))
                 ll.append(0.5 * (ww - np.sum(e * e, axis=0) + quad - logdet))
-            lam.append(np.logaddexp.reduce(np.array(ll) + logw[:, None], axis=0))
-        out.append({"d2": d2, "A": HY - float(sm.h_gauss(PI, d2)),
-                    "D": HY - cond_h_bits(lam[0], lam[1])})
+            lam_d.append(mix(ll, logw, log_rest))
+        row = {"d2": d2, "armed": bool(i_arm < h_end), "A": HY - float(sm.h_gauss(PI, d2))}
+        put(row, "A_mc", *lam_a)
+        put(row, "D", *lam_d)
+        clock.append(row)
         jt = next(j for j, (c, _, pr, *_) in enumerate(comps) if c == true_c and pr == true_prof)
         s0, r = spans[jt]
         basis = v[:p, s0:s0 + 1 + r]
         if d2 > 0:
             proj = basis @ np.linalg.lstsq(basis, vt, rcond=None)[0]
             capture = float(proj @ proj / d2)
-    return seed, out, capture
+    return seed, {"clock": clock, "arm": arm}, capture
 
 
 def run_d(per_seed, nm, hp, pre, n_mc, workers):
     rows, caps = [], []
     with ProcessPoolExecutor(workers) as ex:
-        futs = [ex.submit(seed_info_d, (seed, mu, comps, prof, nm, reg, t, i_arm, hp, pre, n_mc))
-                for seed, (mu, comps, prof, reg, t, i_arm) in per_seed.items()]
+        futs = [ex.submit(seed_info_d, (seed, mu, comps, prof, nm, reg, t, i_arm, t_take, hp,
+                                        pre, n_mc))
+                for seed, (mu, comps, prof, reg, t, i_arm, t_take) in per_seed.items()]
         for fu in as_completed(futs):
             seed, row, cap = fu.result()
             rows.append(row)
             caps.append(cap)
-            print("seed", seed, "capture", cap, json.dumps(row[1]), flush=True)
-    summ = {}
-    for j, hh in enumerate(sm.HORIZONS_H):
-        ok = [r[j] for r in rows if r[j] is not None]
-        if ok:
-            summ[hh] = {"n_seeds": len(ok), "A": float(np.mean([o["A"] for o in ok])),
-                        "D": float(np.mean([o["D"] for o in ok]))}
+            print("seed", seed, "capture", cap, json.dumps(row["clock"][3]), flush=True)
+    summ = summarize(rows, ["A_mc", "D"])
     good = [c for c in caps if c is not None]
-    return {"h": summ, "capture_median": float(np.median(good)) if good else None,
-            "capture_min": float(np.min(good)) if good else None}
+    summ["capture_median"] = float(np.median(good)) if good else None
+    summ["capture_min"] = float(np.min(good)) if good else None
+    return summ
 
 
 def stage_d(out: Path, faults: list[str]):
@@ -536,7 +613,8 @@ def stage_d(out: Path, faults: list[str]):
                     rn = mlb.residuals(vn, fits, cols, model)
                     for kind in per:
                         per[kind][seed] = ((rf[kind] - rn[kind])[:, sel], comps,
-                                           catalog(fault)["profile"], vn["reg"], t, i_arm)
+                                           catalog(fault)["profile"], vn["reg"], t, i_arm,
+                                           t_take)
                     print("prepared", fault, seed, flush=True)
             for kind in per:
                 res = run_d(per[kind], nmods[(name, kind)], mlb.HP, mlb.PRE, 2000, 4)
@@ -580,17 +658,15 @@ def stage_d(out: Path, faults: list[str]):
                             "wheels.k")[wheel])
                     elif fault == "gnss_jump":
                         cat = catalog(fault)
-                        stride = max(1, round(CAND_S / float(t[1] - t[0])))
-                        cands = np.flatnonzero((t >= t_take - LEAD_HIGH)
-                                               & (t <= t_take - LEAD_LOW))[::stride]
                         tele["gnss_resp"] = gnss_filter_response(
-                            seed, pr["vehicle"], t, cands, cat.get("shapes", [cat["profile"]]))
+                            seed, pr["vehicle"], t,
+                            cand_sets(t, t_take, cat.get("shapes", [cat["profile"]])))
                     comps = comps_simple(fault, t, i_arm, t_take, tele)
                     rf = mlb.nn_resid(pr["f"], fits, cols)
                     rn = mlb.nn_resid(pr["n"], fits, cols)
                     for kind in per:
                         per[kind][seed] = (rf[kind] - rn[kind], comps, prof, pr["n"]["reg"], t,
-                                           i_arm)
+                                           i_arm, t_take)
             for kind in per:
                 res = run_d(per[kind], nmods[kind], mlb.NN_HP, mlb.NN_PRE, 1000, 3)
                 result.setdefault(fault, {}).setdefault(prof, {})[kind] = res
